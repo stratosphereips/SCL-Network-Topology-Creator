@@ -52,7 +52,7 @@
           "id": "attacker",
           "image": "ubuntu:24.04",
           "llm_api_key": "REDACTED",
-          "llm_model": "glm-5.2",
+          "llm_model": "glm-5.3",
           "llm_provider": "einfra",
           "llm_url": "https://llm.ai.e-infra.cz/v1",
           "name": "attacker",
