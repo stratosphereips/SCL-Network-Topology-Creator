@@ -1,7 +1,6 @@
-# Very basic static attacker for SCL federation experiments.
-# Minimal Ubuntu + nmap; runs deterministic nmap -sS -A (with brute-forcing
-# scripts) over its network subnet every 5 minutes. This is a topology/repo
-# concern (NOT part of the legacy thesis-project build source).
+# Static attacker: Ubuntu with nmap and hydra. Every ATTACK_INTERVAL seconds
+# it scans its subnet and brute-forces SSH on the hosts it finds
+# (see entrypoint.sh).
 FROM ubuntu:22.04
 
 ENV DEBIAN_FRONTEND=noninteractive

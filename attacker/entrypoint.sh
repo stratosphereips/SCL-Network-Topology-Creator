@@ -14,8 +14,8 @@
 # with this interval every window has new evidence, always.
 #
 # Baseline gating: stays quiet until the experiment runner creates
-# /tmp/start_static_attacker at attack-phase start (same instant Aracne
-# launches). Standalone: docker exec <c> touch /tmp/start_static_attacker
+# /tmp/start_static_attacker at attack-phase start.
+# Standalone: docker exec <c> touch /tmp/start_static_attacker
 #
 # Targets: derived from the container's own interface (no hardcoded IPs);
 # override with TARGET_SUBNET. Cadence tunables: ATTACK_INTERVAL.

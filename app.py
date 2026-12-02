@@ -3434,8 +3434,7 @@ def build_federation_images(slips_branch=None, slips_ref=None):
                                  str(BUILD_SOURCES / 'attacker-static' / 'Dockerfile')))
         log.append('federation_network-attacker: built')
     else:
-        # The static attacker image is defined in THIS plugin repo (very basic
-        # ubuntu + nmap) — not in the mounted legacy build source.
+        # The static attacker image is defined in this repo (attacker/).
         attacker_df = Path(__file__).resolve().parent / 'attacker' / 'Dockerfile'
         if attacker_df.exists():
             result = subprocess.run(
