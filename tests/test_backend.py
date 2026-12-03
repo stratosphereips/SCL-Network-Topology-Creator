@@ -77,6 +77,39 @@ def _basic_topology():
 
 
 # --------------------------------------------------------------------------
+# id/name collision warnings (stale ids after host renames)
+# --------------------------------------------------------------------------
+def _collision_shape():
+    # the sw5 small-topology accident: middle sensor renamed to slips-strong
+    # (id kept), old strong sensor converted to the static attacker (id kept)
+    return {
+        "name": "Shifted", "networks": [{
+            "id": "net1", "name": "N", "cidr": "10.77.1.0/24",
+            "hosts": [
+                {"id": "slips-weak", "name": "slips-weak", "type": "normal-user",
+                 "profile": {"slips_variant": "weak", "services": [], "connections": [], "internal": []}},
+                {"id": "slips-middle", "name": "slips-strong", "type": "normal-user",
+                 "profile": {"slips_variant": "strong", "services": [], "connections": [], "internal": []}},
+                {"id": "slips-strong", "name": "static-attacker", "type": "static-attacker",
+                 "profile": {"services": [], "connections": [], "internal": []}},
+            ]}],
+        "routers": [{"id": "r1", "name": "core"}],
+    }
+
+
+def test_id_name_collision_warns_on_stale_rename_id():
+    topo = app.validate_topology(_collision_shape())
+    warnings = app.id_name_collision_warnings(topo)
+    assert len(warnings) == 1
+    assert "static-attacker" in warnings[0] and "slips-strong" in warnings[0]
+
+
+def test_id_name_collision_silent_for_deliberate_nonname_ids():
+    topo = app.validate_topology(_basic_topology())  # ids s1/s2/f1/n1, no collisions
+    assert app.id_name_collision_warnings(topo) == []
+
+
+# --------------------------------------------------------------------------
 # node_image / node_entrypoint — composed from the profile, not a type enum
 # --------------------------------------------------------------------------
 def test_node_image_sensor():
@@ -270,9 +303,9 @@ def test_node_config_service_and_internal_target():
 
 def test_node_config_resources_capacity():
     s1 = _generate()["services"]["slip-net-s1"]
-    assert s1["cpus"] == 1 and s1["mem_limit"] == "2g"  # weak
+    assert s1["cpus"] == 4 and s1["mem_limit"] == "4g"  # weak
     s2 = _generate()["services"]["slip-net-s2"]
-    assert s2["cpus"] == 4 and s2["mem_limit"] == "8g"  # strong
+    assert s2["cpus"] == 4 and s2["mem_limit"] == "4g"  # strong (same as weak)
     assert s1["cap_add"] == ["NET_ADMIN", "NET_RAW", "SYS_ADMIN"]
 
 
@@ -302,12 +335,42 @@ def test_generate_compose_all_hosts_present():
 # new federation behaviours: exclusive services, repeats, internal targets,
 # egress default
 # --------------------------------------------------------------------------
-def test_snmp_and_web_are_mutually_exclusive():
-    p = app._normalize_profile({"services": ["snmp", "web"]})
-    assert p["services"] in (["snmp"], ["web"])  # only first of the group kept
+def test_services_are_not_mutually_exclusive():
+    # Any combination of services is allowed on one node (the snmp+web
+    # port-8000 overlap is benign: same /www content, second server fails to
+    # bind while the daemons keep running).
+    p = app._normalize_profile({"services": ["snmp", "ftp"]})
+    assert p["services"] == ["snmp", "ftp"]
 
     p = app._normalize_profile({"services": ["web", "snmp"]})
-    assert p["services"] == ["web"]  # first occurrence retained, snmp dropped
+    assert p["services"] == ["web", "snmp"]
+
+    p = app._normalize_profile({"services": ["ftp", "snmp", "web", "sqlite"]})
+    assert p["services"] == ["ftp", "snmp", "web", "sqlite"]
+
+
+def test_new_connection_types_registered():
+    assert "reddit" in app.CONNECTION_TYPES
+    assert app.CONNECTION_TYPES["reddit"]["scope"] == "external"
+    assert app.CONNECTION_TYPES["reddit"]["command"] == "/scripts/internet-traffic.sh reddit"
+
+    assert "sqlite_check" in app.CONNECTION_TYPES
+    sqlite_check = app.CONNECTION_TYPES["sqlite_check"]
+    assert sqlite_check["scope"] == "internal"
+    assert sqlite_check["target_role"] == "sqlite"
+    assert sqlite_check["command"] == "/scripts/check-sqlite.sh {target}"
+
+
+def test_connection_commands_use_absolute_script_paths():
+    # The images bake the scripts into /scripts and cron's default PATH does
+    # not include it, so bare names would never resolve.
+    for spec in app.CONNECTION_TYPES.values():
+        assert "/scripts/" in spec["command"], spec
+
+
+def test_sqlite_service_is_a_selectable_role_target():
+    assert "sqlite" in app.SERVICES
+    assert app.SERVICES["sqlite"]["target_role"] == "sqlite"
 
 
 def test_internal_connections_normalized_with_target():
@@ -353,7 +416,7 @@ def test_internal_target_resolves_to_explicit_device():
                  "profile": {"slips_variant": "none", "services": ["ftp"], "connections": [], "internal": []}},
                 {"id": "s1", "name": "scanner", "type": "normal-user", "repeats": 2,
                  "profile": {"slips_variant": "none", "services": [], "connections": [],
-                             "internal": [{"id": "ftp_check", "target": "client"}]}},
+                              "internal": [{"id": "ftp_check", "target": "client"}]}},
             ],
         }],
         "routers": [{"id": "r1", "name": "core"}],
@@ -363,6 +426,59 @@ def test_internal_target_resolves_to_explicit_device():
     host = valid["networks"][0]["hosts"][1]
     cron = app._connection_cron_lines(valid, host["profile"])
     assert any("check-ftp.sh client" in line for line in cron)
+
+
+def test_internal_target_repeats_group_fans_out():
+    # A connection pointing at an authored host with repeats=N must produce
+    # one cron line per expanded instance (the group), so every clone of the
+    # source keeps an identical crontab and every duplicate is contacted.
+    topology = {
+        "name": "t",
+        "networks": [{
+            "id": "n", "cidr": "10.77.1.0/24", "internet": True,
+            "hosts": [
+                {"id": "c1", "name": "ftp-1", "type": "normal-user", "repeats": 3,
+                 "profile": {"slips_variant": "none", "services": ["ftp"], "connections": [], "internal": []}},
+                {"id": "s1", "name": "scanner", "type": "normal-user", "repeats": 2,
+                 "profile": {"slips_variant": "none", "services": [], "connections": [],
+                              "internal": [{"id": "ftp_check", "target": "ftp-1"}]}},
+            ],
+        }],
+        "routers": [{"id": "r1", "name": "core"}],
+    }
+    valid = app.validate_topology(topology)
+    valid["id"] = "t"
+    host = valid["networks"][0]["hosts"][1]
+    cron = app._connection_cron_lines(valid, host["profile"])
+    assert cron == [
+        "* * * * * /scripts/check-ftp.sh ftp-1",
+        "* * * * * /scripts/check-ftp.sh ftp-1-2",
+        "* * * * * /scripts/check-ftp.sh ftp-1-3",
+    ]
+
+
+def test_invalid_interval_falls_back_to_default():
+    # A malformed interval (e.g. a 6-field typo from the UI) must never reach
+    # the crontab: it would make cron reject the whole file and kill the node.
+    topology = {
+        "name": "t",
+        "networks": [{
+            "id": "n", "cidr": "10.77.1.0/24", "internet": True,
+            "hosts": [
+                {"id": "s1", "name": "scanner", "type": "normal-user",
+                 "profile": {"slips_variant": "weak", "services": [],
+                             "connections": [{"id": "google", "interval": "*/3 * * * * *"},
+                                             {"id": "wikipedia", "interval": "garbage"}], "internal": []}},
+            ],
+        }],
+        "routers": [{"id": "r1", "name": "core"}],
+    }
+    valid = app.validate_topology(topology)
+    cron = app._connection_cron_lines(valid, valid["networks"][0]["hosts"][0]["profile"])
+    assert cron == ["*/7 * * * * /scripts/internet-traffic.sh google",
+                    "*/5 * * * * /scripts/internet-traffic.sh wikipedia"]
+    # and no 6-field schedule leaks through anywhere
+    assert not any(c.startswith("*/3 * * * * *") for c in cron)
 
 
 # --------------------------------------------------------------------------
@@ -432,7 +548,7 @@ def test_repeats_replica_cron_baked_everywhere():
     for replica in ("slips-1", "slips-1-2", "slips-1-3"):
         host = valid["networks"][0]["hosts"][0]
         cfg = app.node_config(valid, {**host, "name": replica}, host["profile"], peers)
-        assert "*/5 * * * * internet-traffic.sh wikipedia" in cfg, cfg
+        assert "*/5 * * * * /scripts/internet-traffic.sh wikipedia" in cfg, cfg
 
 
 def test_repeats_replicas_are_never_attacker_pivot():
@@ -463,3 +579,177 @@ def test_repeats_default_to_1():
         {"id": "h", "name": "h1", "type": "normal-user"}]}]}
     valid = app.validate_topology(topology)
     assert valid["networks"][0]["hosts"][0]["repeats"] == 1
+
+
+# --------------------------------------------------------------------------
+# 'apache' service: the slips-image webpage as a services tickbox
+# --------------------------------------------------------------------------
+def _apache_topology():
+    return {
+        "name": "apache",
+        "networks": [{
+            "id": "n", "cidr": "10.77.1.0/24", "internet": True,
+            "hosts": [
+                {"id": "s1", "name": "sensor-apache", "type": "normal-user",
+                 "profile": {"slips_variant": "strong", "attacker_pivot": False,
+                             "services": ["apache"], "connections": []}},
+                {"id": "s2", "name": "sensor-plain", "type": "normal-user",
+                 "profile": {"slips_variant": "weak", "attacker_pivot": False,
+                             "services": [], "connections": []}},
+                {"id": "svc1", "name": "svc-both", "type": "normal-user",
+                 "profile": {"slips_variant": "none", "attacker_pivot": False,
+                             "services": ["snmp", "apache"], "connections": []}},
+                {"id": "svc2", "name": "svc-web", "type": "normal-user",
+                 "profile": {"slips_variant": "none", "attacker_pivot": False,
+                             "services": ["web"], "connections": []}},
+            ],
+        }],
+        "routers": [{"id": "r1", "name": "core"}],
+    }
+
+
+def _apache_valid():
+    valid = app.validate_topology(_apache_topology())
+    valid["id"] = "apache"
+    return valid
+
+
+def _host(valid, name):
+    return next(h for h in valid["networks"][0]["hosts"] if h["name"] == name)
+
+
+def test_apache_service_is_registered():
+    assert "apache" in app.SERVICES
+    assert app.SERVICES["apache"]["target_role"] == "web"
+    assert app.SERVICES["apache"]["label"] == "Apache webpage"
+
+
+def test_apache_on_sensor_becomes_run_web_and_no_services_line():
+    valid = _apache_valid()
+    host = _host(valid, "sensor-apache")
+    cfg = app.node_config(valid, host, host["profile"], ["sensor-apache", "sensor-plain"], "10.77.1.254")
+    assert "RUN_WEB=1" in cfg
+    assert "SERVICES='apache'" not in cfg
+    assert "SLIPS_PROFILE=strong" in cfg
+
+
+def test_sensor_without_apache_has_no_run_web():
+    valid = _apache_valid()
+    host = _host(valid, "sensor-plain")
+    cfg = app.node_config(valid, host, host["profile"], ["sensor-apache", "sensor-plain"], "10.77.1.254")
+    assert "RUN_WEB" not in cfg
+
+
+def test_apache_on_service_host_translates_to_web():
+    # 'apache' only exists on the slips image; on a service host it maps to
+    # 'web', which serves the same consolidated frontpage from /www.
+    valid = _apache_valid()
+    host = _host(valid, "svc-both")
+    cfg = app.node_config(valid, host, host["profile"], [])
+    assert "SERVICES='snmp,web'" in cfg
+    assert "apache" not in cfg
+
+
+def test_apache_web_dedupes_when_web_also_ticked():
+    topo = _apache_topology()
+    topo["networks"][0]["hosts"][3]["profile"]["services"] = ["web", "apache"]
+    valid = app.validate_topology(topo)
+    valid["id"] = "apache"
+    host = _host(valid, "svc-web")
+    cfg = app.node_config(valid, host, host["profile"], [])
+    assert "SERVICES='web'" in cfg
+    assert "apache" not in cfg
+
+
+def test_apache_sensors_join_keepalive_targets():
+    valid = _apache_valid()
+    targets = app.keepalive_targets(valid)
+    assert "http://sensor-apache:8000" in targets
+    assert "http://svc-web:8000" in targets
+    assert "http://svc-both:8000" in targets
+    # plain sensor never serves a page
+    assert "http://sensor-plain:8000" not in targets
+
+
+def test_web_internal_role_fallback_finds_apache_host():
+    # A web_internal connection with no explicit target falls back to a host
+    # providing the 'web' role — including an apache-ticked sensor.
+    topo = _apache_topology()
+    topo["networks"][0]["hosts"][1]["profile"]["connections"] = [
+        {"id": "web_internal", "target": "", "interval": "*/2 * * * *"}
+    ]
+    valid = app.validate_topology(topo)
+    host = valid["networks"][0]["hosts"][1]
+    cron = app._connection_cron_lines(valid, host["profile"])
+    assert cron == ["*/2 * * * * /scripts/curl-website.sh http://sensor-apache:8000"]
+
+
+def test_legacy_run_web_migrates_to_apache_service():
+    topo = _apache_topology()
+    topo["networks"][0]["hosts"][0]["run_web"] = True
+    topo["networks"][0]["hosts"][0]["profile"]["services"] = []
+    valid = app.validate_topology(topo)
+    host = _host(valid, "sensor-apache")
+    assert "apache" in host["profile"]["services"]
+    cfg = app.node_config(valid, host, host["profile"], ["sensor-apache"], "10.77.1.254")
+    assert "RUN_WEB=1" in cfg
+    assert "SERVICES='apache'" not in cfg
+
+
+def test_apache_sensor_with_repeats_serves_on_all_clones():
+    topo = _apache_topology()
+    topo["networks"][0]["hosts"][0]["repeats"] = 3
+    valid = app.validate_topology(topo)
+    valid["id"] = "apache"
+    comp = app.generate_compose(valid)
+    for cid in ("n-s1", "n-s1-2", "n-s1-3"):
+        ep = " ".join(comp["services"][cid]["entrypoint"])
+        assert "RUN_WEB=1" in ep, cid
+
+
+# --------------------------------------------------------------------------
+# egress: router NAT survives compose escaping, DNS + gateway on managed nodes
+# --------------------------------------------------------------------------
+def _internet_compose(internet=True):
+    topo = _basic_topology()
+    topo["networks"][0]["internet"] = internet
+    valid = app.validate_topology(topo)
+    valid["id"] = "egress"
+    return app.generate_compose(valid)
+
+
+def _compose_interpolate(text):
+    # docker compose turns the '$$' escape back into one literal '$'
+    return text.replace("$$", "$")
+
+
+def test_router_nat_rules_survive_compose_escaping():
+    # Regression (Sep 4 - Oct 6): the router script was escaped twice, so
+    # the shell saw '$$wan_if' (PID + 'wan_if') and every forward/NAT rule
+    # named a nonexistent interface -> no egress anywhere.
+    router = _internet_compose()["services"]["router-r1"]
+    script = _compose_interpolate(router["command"][-1])
+    assert 'oifname "$wan_if" accept' in script
+    assert 'oifname "$wan_if" masquerade' in script
+    assert "awk '{print $5; exit}'" in script
+    assert "$$" not in script
+
+
+def test_internet_network_hosts_get_dns_resolvers():
+    comp = _internet_compose(internet=True)
+    for name in ("slip-net-s1", "slip-net-s2", "slip-net-f1", "slip-net-n1"):
+        assert comp["services"][name]["dns"] == app.SIM_DNS
+
+
+def test_isolated_network_hosts_get_no_dns_override():
+    comp = _internet_compose(internet=False)
+    for name in ("slip-net-s1", "slip-net-f1"):
+        assert "dns" not in comp["services"][name]
+
+
+@pytest.mark.parametrize("host_id", ["s1", "f1"])
+def test_node_config_gateway_for_sensors_and_services(host_id):
+    valid = app.validate_topology(_basic_topology())
+    host = next(h for h in valid["networks"][0]["hosts"] if h["id"] == host_id)
+    cfg = app.node_config(valid, host, host["profile"], ["slips-1"], "10.77.1.254")
+    assert "GATEWAY_IP=10.77.1.254" in cfg

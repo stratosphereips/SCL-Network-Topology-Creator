@@ -44,9 +44,9 @@ OG_EXPERIMENT = {
              "profile": {"slips_variant": "none", "services": ["ftp"], "connections": [
                  {"id": "google", "interval": "*/6 * * * *"},
                  {"id": "wikipedia", "interval": "*/8 * * * *"}]}},
-            {"id": "u2", "name": "ubuntu-2", "type": "normal-user",
-             "ssh_enabled": True, "username": "admin", "password": "admin",
-             "profile": {"slips_variant": "none", "services": ["snmp"], "connections": []}},
+             {"id": "u2", "name": "ubuntu-2", "type": "normal-user",
+              "ssh_enabled": True, "username": "admin", "password": "admin",
+              "profile": {"slips_variant": "none", "services": ["snmp", "web"], "connections": []}},
         ],
     }],
     "routers": [{"id": "r1", "name": "core"}],
@@ -84,11 +84,11 @@ def test_compose_has_all_expected_services(og_compose):
 def test_compose_sensor_caps_and_resources(og_topology, og_compose):
     s1 = og_compose["services"]["fed-s1"]
     assert s1["cap_add"] == ["NET_ADMIN", "NET_RAW", "SYS_ADMIN"]
-    assert s1["cpus"] == 4 and s1["mem_limit"] == "8g"  # strong
+    assert s1["cpus"] == 4 and s1["mem_limit"] == "4g"  # strong
     s2 = og_compose["services"]["fed-s2"]
-    assert s2["cpus"] == 2 and s2["mem_limit"] == "4g"  # middle
+    assert s2["cpus"] == 4 and s2["mem_limit"] == "4g"  # middle
     s3 = og_compose["services"]["fed-s3"]
-    assert s3["cpus"] == 1 and s3["mem_limit"] == "2g"  # weak
+    assert s3["cpus"] == 4 and s3["mem_limit"] == "4g"  # weak
 
 
 # ---------------------------------------------------------------------------
@@ -97,20 +97,20 @@ def test_compose_sensor_caps_and_resources(og_topology, og_compose):
 OG_CRONS = {
     # node -> set of cron lines expected (from the OG slips/ftp entrypoints)
     "fed-s1": {
-        "* * * * * check-ftp.sh ubuntu-1",
-        "*/5 * * * * internet-traffic.sh wikipedia",
+        "* * * * * /scripts/check-ftp.sh ubuntu-1",
+        "*/5 * * * * /scripts/internet-traffic.sh wikipedia",
     },
     "fed-s2": {
-        "*/2 * * * * curl-website.sh ubuntu-2",
-        "*/7 * * * * internet-traffic.sh google",
+        "*/2 * * * * /scripts/curl-website.sh http://ubuntu-2:8000",
+        "*/7 * * * * /scripts/internet-traffic.sh google",
     },
     "fed-s3": {
-        "*/4 * * * * curl-website.sh slips-1",
-        "*/10 * * * * internet-traffic.sh wikipedia",
+        "*/4 * * * * /scripts/curl-website.sh http://slips-1:8000",
+        "*/10 * * * * /scripts/internet-traffic.sh wikipedia",
     },
     "fed-f1": {
-        "*/6 * * * * internet-traffic.sh google",
-        "*/8 * * * * internet-traffic.sh wikipedia",
+        "*/6 * * * * /scripts/internet-traffic.sh google",
+        "*/8 * * * * /scripts/internet-traffic.sh wikipedia",
     },
 }
 
@@ -139,8 +139,24 @@ def test_no_wikipedia_paper_registry_entry():
     assert "google" in app.CONNECTION_TYPES  # OG uses google traffic
 
 
-def test_served_webpages_identical_to_og():
-    # service /www is OG snmp/www/index.html; slips /var/www/slips_site is OG slips_site
+def test_og_keepalive_targets_and_gateway(og_topology):
+    # The OG keepalive loop curls the FTP host on :21 and both web hosts on
+    # :8000 (mirroring the original http://IP:21 quirk), on every sensor.
+    targets = app.keepalive_targets(og_topology)
+    assert targets == [
+        "http://slips-1:8000",
+        "http://ubuntu-1:21",
+        "http://ubuntu-2:8000",
+    ]
+    peers = app.peer_names_of(og_topology)
+    cfg = app.node_config(og_topology, og_topology["networks"][0]["hosts"][0],
+                          og_topology["networks"][0]["hosts"][0]["profile"], peers, "172.20.1.254")
+    assert "KEEPALIVE_TARGETS='http://slips-1:8000 http://ubuntu-1:21 http://ubuntu-2:8000'" in cfg
+    assert "GATEWAY_IP=172.20.1.254" in cfg
+
+
+def test_served_webpages_identical_to_build_sources():
+    # images serve exactly the plugin's own federation/ build sources
     def image_web(image, path):
         return subprocess.run(
             ["docker", "run", "--rm", "--entrypoint", "sh", image, "-c", f"cat {path}"],
@@ -149,10 +165,10 @@ def test_served_webpages_identical_to_og():
 
     svc = image_web(app.SERVICE_RUNTIME_IMAGE, "/www/index.html")
     slips = image_web(app.SLIPS_RUNTIME_IMAGE, "/var/www/slips_site/index.html")
-    og_svc = open("/home/svobojan/thesis_project/snmp/www/index.html").read()
-    og_slips = open("/home/svobojan/thesis_project/slips/slips_site/index.html").read()
-    assert svc == og_svc, "service /www web page differs from OG"
-    assert slips == og_slips, "slips_site web page differs from OG"
+    src_svc = (app.BUILD_SOURCES / "snmp" / "www" / "index.html").read_text()
+    src_slips = (app.BUILD_SOURCES / "slips" / "slips_site" / "index.html").read_text()
+    assert svc == src_svc, "service /www web page differs from federation/ source"
+    assert slips == src_slips, "slips_site web page differs from federation/ source"
 
 
 # ---------------------------------------------------------------------------
@@ -236,9 +252,10 @@ def test_bake_one_container_verify_and_cleanup(og_topology, og_compose):
                 if expected not in cron.stdout:
                     out["missing_cron"] = expected
                     return out
-            # SLIPS process must be running
-            proc = _exec(container, "pgrep -f 'slips.py -c' || true")
-            if "slips.py" not in proc.stdout:
+            # SLIPS process must be running. pgrep prints PIDs only; use the
+            # [.] regex trick so the probe's own shell never self-matches.
+            proc = _exec(container, "pgrep -f 'slips[.]py -c' || true")
+            if not proc.stdout.strip():
                 out["slips"] = "not running"
                 return out
             out["ok"] = True
@@ -289,4 +306,3 @@ def _exec(container, cmd):
         ["docker", "exec", container, "sh", "-lc", cmd],
         capture_output=True, text=True,
     )
-

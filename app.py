@@ -11,12 +11,16 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib import error as urllib_error
 from urllib import request as urllib_request
-from urllib.parse import unquote, urlsplit
+from urllib.parse import quote, unquote, urlsplit
 
 HOST = '0.0.0.0'
 PORT = 9002
 DATA_DIR = Path(os.environ.get('TOPOLOGY_DATA_DIR', '/app/data'))
 TOPOLOGIES_DIR = DATA_DIR / 'topologies'
+# Topologies committed to this repo, seeded into the data volume on
+# startup so teammates get them from the branch (absent-only; never
+# overwrites a volume copy).
+BUNDLED_TOPOLOGIES_DIR = Path(__file__).resolve().parent / 'topologies'
 BASE_IMAGE = 'scl-plugin-network-topology-ubuntu:0.1'
 LLM_URL = os.environ.get('DASHBOARD_LLM_URL', 'http://dashboard/api/llm/chat')
 SERVER = None
@@ -150,23 +154,25 @@ SLIPS_PROFILES = {
     'none': {'label': 'None', 'resources': {}, 'modules': []},
     'weak': {
         'label': 'Weak',
-        'resources': {'cpus': 1, 'mem': '2g'},
+        'resources': {'cpus': 4, 'mem': '4g'},  # equal for every variant: variants differ by detectors only
         'modules': ['connected_flows', 'timeline'],
     },
     'middle': {
         'label': 'Middle',
-        'resources': {'cpus': 2, 'mem': '4g'},
+        'resources': {'cpus': 4, 'mem': '4g'},  # equal for every variant: variants differ by detectors only
         'modules': ['connected_flows', 'timeline', 'ml_online'],
     },
     'strong': {
         'label': 'Strong',
-        'resources': {'cpus': 4, 'mem': '8g'},
+        'resources': {'cpus': 4, 'mem': '4g'},  # equal for every variant: variants differ by detectors only
         'modules': ['connected_flows', 'timeline', 'ml_online', 'brute_force'],
     },
 }
 
-# Service registries. 'snmp' and 'web' are mutually exclusive on a node
-# (both would fight for port 8000) — enforced by EXCLUSIVE_SERVICE_GROUPS.
+# Service registry (built-ins; the mounted build source's services.json is
+# merged over these at startup). Services are freely combinable on a node and
+# never bundled: snmp serves only SNMP; a webpage on :8000 is always the
+# explicit `web` tick box (or run_web on a slips sensor).
 SERVICES = {
     'ftp': {
         'label': 'FTP server',
@@ -179,54 +185,92 @@ SERVICES = {
         'entrypoint': 'snmp-entrypoint.sh',
         'ports': ['161/udp'],
         'target_role': 'snmp',
-        'group': 'http',
     },
     'web': {
         'label': 'Web server',
         'entrypoint': 'web-entrypoint.sh',
         'ports': ['8000/tcp'],
         'target_role': 'web',
-        'group': 'http',
+    },
+    'apache': {
+        # The slips-image webpage (apache on :8000, /var/www/slips_site).
+        # Meaningful on sensor hosts (node_config maps it to RUN_WEB=1);
+        # on a plain service host it is translated to the 'web' service,
+        # which serves the same consolidated frontpage from /www.
+        'label': 'Apache webpage',
+        'entrypoint': 'slips-run-web',
+        'ports': ['8000/tcp'],
+        'target_role': 'web',
+    },
+    'sqlite': {
+        'label': 'SQLite DB',
+        'entrypoint': 'service-entrypoint.sh',
+        'ports': ['8010/tcp'],
+        'target_role': 'sqlite',
     },
 }
 
-# Only one service per group may be selected on a node.
-EXCLUSIVE_SERVICE_GROUPS = [['snmp', 'web']]
-
 # Connection registry is loaded from connections.json (next to app.py) so new
 # external/internal connection types can be added without touching code.
+# Commands use absolute /scripts/ paths: the images bake the scripts there and
+# cron's default PATH does not include /scripts.
 DEFAULT_CONNECTION_TYPES = {
     'wikipedia': {
         'label': 'Wikipedia (external)',
         'scope': 'external',
         'interval': '*/5 * * * *',
-        'command': 'internet-traffic.sh wikipedia',
+        'command': '/scripts/internet-traffic.sh wikipedia',
     },
     'google': {
         'label': 'Google (external)',
         'scope': 'external',
         'interval': '*/7 * * * *',
-        'command': 'internet-traffic.sh google',
+        'command': '/scripts/internet-traffic.sh google',
+    },
+    'reddit': {
+        'label': 'Reddit, 30s reload (external)',
+        'scope': 'external',
+        'interval': '*/5 * * * *',
+        'command': '/scripts/internet-traffic.sh reddit',
     },
     'images': {
         'label': 'Images (external)',
         'scope': 'external',
         'interval': '*/7 * * * *',
-        'command': 'internet-traffic.sh images',
+        'command': '/scripts/internet-traffic.sh images',
+    },
+    'github': {
+        'label': 'GitHub (external)',
+        'scope': 'external',
+        'interval': '*/6 * * * *',
+        'command': '/scripts/internet-traffic.sh github',
+    },
+    'news': {
+        'label': 'BBC News (external)',
+        'scope': 'external',
+        'interval': '*/4 * * * *',
+        'command': '/scripts/internet-traffic.sh news',
     },
     'ftp_check': {
         'label': 'FTP check (internal)',
         'scope': 'internal',
         'interval': '* * * * *',
-        'command': 'check-ftp.sh {target}',
+        'command': '/scripts/check-ftp.sh {target}',
         'target_role': 'ftp',
     },
     'web_internal': {
         'label': 'Internal web (internal)',
         'scope': 'internal',
         'interval': '*/2 * * * *',
-        'command': 'curl-website.sh {target}',
+        'command': '/scripts/curl-website.sh http://{target}:8000',
         'target_role': 'web',
+    },
+    'sqlite_check': {
+        'label': 'SQLite query (internal)',
+        'scope': 'internal',
+        'interval': '*/2 * * * *',
+        'command': '/scripts/check-sqlite.sh {target}',
+        'target_role': 'sqlite',
     },
 }
 
@@ -252,10 +296,6 @@ CONNECTION_TYPES = _load_connection_types()
 # Extra connection types that hit a specific device rather than a role. The
 # plugin resolves {target} by hostname (stable across IP changes); a Role target
 # is only a fallback for a connection whose target device was never chosen.
-def _service_group_of(service_id):
-    return (SERVICES.get(service_id) or {}).get('group')
-
-
 def _normalize_profile(profile):
     """Coerce a host profile to a known shape; drop unknown/nonexistent ids.
 
@@ -270,7 +310,6 @@ def _normalize_profile(profile):
     if slips_variant not in SLIPS_PROFILES:
         slips_variant = 'none'
     services = [s for s in (profile.get('services') or []) if s in SERVICES]
-    services = _dedupe_exclusive_services(services)
     connections = _normalize_connections(profile.get('connections'), profile.get('internal'))
     return {
         'role': profile.get('role') if profile.get('role') == 'attacker' else None,
@@ -280,19 +319,6 @@ def _normalize_profile(profile):
         'connections': connections,
     }
 
-
-def _dedupe_exclusive_services(services):
-    """Drop services that would conflict within a mutually-exclusive group."""
-    selected_groups = set()
-    result = []
-    for service_id in services:
-        group = _service_group_of(service_id)
-        if group and group in selected_groups:
-            continue
-        if group:
-            selected_groups.add(group)
-        result.append(service_id)
-    return result
 
 def _normalize_connections(connections, internal=None):
     """Unify profile connections (external + internal) into list of instances.
@@ -337,31 +363,59 @@ def _connection_cron_lines(topology, profile):
     """Expand a host's connection instances into concrete crontab lines.
 
     External connections have fixed commands. Internal connections resolve
-    {target} to the *specific* device (hostname) chosen for that connection;
-    if no device was chosen, fall back to any host that provides the required
-    service role. Each instance may carry its own interval override.
+    {target} to the device (hostname) chosen for that connection; if no
+    device was chosen, fall back to any host that provides the required
+    service role. A target that names an authored host with repeats>1 fans
+    out to every expanded instance of that group (one cron line per
+    instance), so pointing at a duplicated host means "the whole group" and
+    every clone of the source keeps an identical crontab.
+    Each instance may carry its own interval override.
     """
     lines = []
     role_to_host = {}
     targets = set()
+    repeat_groups = {}
     for net in topology.get('networks', []):
+        for host in net.get('hosts', []):
+            times = int(host.get('repeats') or 1)
+            if times > 1:
+                base = host.get('name') or host.get('id')
+                if base:
+                    repeat_groups[base] = [base] + [f'{base}-{i}' for i in range(2, times + 1)]
         for host in expand_repeats(net.get('hosts', [])):
             targets.add(host['name'])
             hprofile = host.get('profile') or {}
             for svc in hprofile.get('services', []):
                 role_to_host.setdefault(svc, host['name'])
+                role = (SERVICES.get(svc) or {}).get('target_role')
+                if role:
+                    # e.g. 'apache' also counts as a 'web' provider, so
+                    # web_internal's fallback finds slips-served webpages.
+                    role_to_host.setdefault(role, host['name'])
     for entry in profile.get('connections', []):
         ct = CONNECTION_TYPES.get(entry.get('id'))
         if not ct:
             continue
         command = ct['command']
         interval = entry.get('interval') or ct.get('interval') or '* * * * *'
+        # Never emit a malformed crontab line: cron schedule fields must be
+        # exactly 5 tokens, otherwise `crontab -` rejects the whole file and
+        # the node's entrypoint dies (silently losing the host).
+        if len(interval.split()) != 5:
+            interval = ct.get('interval') or '* * * * *'
+            if len(interval.split()) != 5:
+                interval = '* * * * *'
         target_role = ct.get('target_role')
         if target_role:
             target = entry.get('target') or ''
-            if target not in targets:
-                target = role_to_host.get(target_role, 'localhost')
-            command = command.replace('{target}', target)
+            names = repeat_groups.get(target)
+            if not names:
+                if target not in targets:
+                    target = role_to_host.get(target_role, 'localhost')
+                names = [target]
+            for name in names:
+                lines.append(f"{interval} {command.replace('{target}', name)}")
+            continue
         lines.append(f"{interval} {command}")
     return lines
 
@@ -370,22 +424,68 @@ def _connection_cron_lines(topology, profile):
 # bash-sourcable file (node.conf) into the container at boot (via its
 # entrypoint) — no per-node environment variables, no host bind-mounts.
 NODE_CONFIG_PATH = '/opt/network-setup/node.conf'
+# Resolvers for hosts on internet-enabled networks. The sim networks are
+# docker-internal, where docker's embedded DNS answers container names but
+# never forwards outside names; with explicit `dns:` it forwards them to
+# these servers (reached through the topology router's NAT) while container
+# names keep resolving. Public resolvers on purpose: the pivot firewall
+# blocks the local campus range.
+SIM_DNS = [x.strip() for x in os.environ.get('SIM_DNS', '8.8.8.8,1.1.1.1').split(',') if x.strip()]
 
 
-def node_config(topology, host, profile, peer_names):
+def keepalive_targets(topology):
+    """URLs every slips sensor curls every 30s (Zeek keepalive loop).
+
+    Mirrors the original fixed experiment's loop (FTP host on :21, web
+    hosts on :8000) but resolved from the live topology: hosts providing
+    the ftp service, hosts serving HTTP on 8000 (the explicit `web`
+    service, or a sensor with run_web). snmp serves only SNMP — web is
+    never bundled into another service.
+    """
+    targets = []
+    for net in topology.get('networks', []):
+        for host in expand_repeats(net.get('hosts', [])):
+            hprofile = host.get('profile') or {}
+            services = hprofile.get('services') or []
+            if 'ftp' in services:
+                targets.append(f'http://{host["name"]}:21')
+            serves_web = ('web' in services or 'apache' in services or
+                          (hprofile.get('slips_variant', 'none') != 'none' and host.get('run_web')))
+            if serves_web:
+                targets.append(f'http://{host["name"]}:8000')
+    return targets
+
+
+def node_config(topology, host, profile, peer_names, gateway_ip=''):
     """Return the node.conf content (bash-sourcable) encoding a node's setup."""
     profile = profile or {}
     out = []
-    if profile.get('slips_variant', 'none') != 'none':
+    is_sensor = profile.get('slips_variant', 'none') != 'none'
+    services = list(profile.get('services') or [])
+    if is_sensor:
         sv = profile['slips_variant']
         if sv in SLIPS_PROFILES:
             out.append(f'SLIPS_PROFILE={sv}')
         if peer_names:
             out.append(f"SLIPS_PEERS='{','.join(peer_names)}'")
-        if host.get('run_web'):
+        if 'apache' in services or host.get('run_web'):
+            # the slips image starts apache on :8000 when RUN_WEB=1
             out.append('RUN_WEB=1')
-    if profile.get('services'):
-        out.append(f"SERVICES='{','.join(profile['services'])}'")
+        targets = keepalive_targets(topology)
+        if targets:
+            out.append(f"KEEPALIVE_TARGETS='{' '.join(targets)}'")
+        # 'apache' is realized via RUN_WEB, not the image-less service list.
+        services = [s for s in services if s != 'apache']
+    elif services:
+        # 'apache' only exists on the slips image; on a plain service host
+        # the same consolidated frontpage is served by the 'web' service.
+        services = list(dict.fromkeys('web' if s == 'apache' else s for s in services))
+    if services:
+        out.append(f"SERVICES='{','.join(services)}'")
+    if gateway_ip:
+        # every managed node routes via the topology router (its entrypoint
+        # sets the default route; the sim networks are docker-internal)
+        out.append(f'GATEWAY_IP={gateway_ip}')
     cron = [line for line in _connection_cron_lines(topology, profile) if line.strip()]
     if cron:
         out.append(f"EXTRA_CRON='{chr(10).join(cron)}'")
@@ -942,11 +1042,10 @@ INDEX_HTML = r"""<!doctype html>
             </div>
             <div class="span-3">
               <label for="networkCount">Networks</label>
-              <input id="networkCount" type="number" min="1" max="8" value="3">
+              <input id="networkCount" type="number" min="0" max="8" value="3">
             </div>
             <div class="span-4">
-              <label for="defaultHosts">Default hosts per network</label>
-              <input id="defaultHosts" type="number" min="1" max="12" value="3">
+              <div class="muted" style="padding-top: 28px">Choose how many networks here; set hosts per network on each network card.</div>
             </div>
           </div>
           <p class="muted">Create routed Ubuntu-based SCL labs with segmented networks, multiple routers per network, firewall rules, users, and generated data.</p>
@@ -993,7 +1092,7 @@ INDEX_HTML = r"""<!doctype html>
             <div id="routers" class="router-list"></div>
           </div>
           <div class="toolbar">
-            <button class="secondary" id="rebuildNetworks">Apply network count</button>
+            <button class="fed" id="rebuildNetworks" title="Add or remove networks to match the Networks field (hosts stay per network)">Apply network count</button>
             <button class="secondary" id="balancedPreset">Balanced preset</button>
             <button class="secondary" id="enterprisePreset">Enterprise preset</button>
           </div>
@@ -1067,7 +1166,6 @@ INDEX_HTML = r"""<!doctype html>
       const selectedJsonEl = document.getElementById('selectedJson');
       const topologyName = document.getElementById('topologyName');
       const networkCount = document.getElementById('networkCount');
-      const defaultHosts = document.getElementById('defaultHosts');
       const routerSshEnabled = document.getElementById('routerSshEnabled');
       const routerUsername = document.getElementById('routerUsername');
       const routerPassword = document.getElementById('routerPassword');
@@ -1416,7 +1514,7 @@ INDEX_HTML = r"""<!doctype html>
               </div>
             </div>
             <div class="toolbar" style="margin: 10px 0">
-              <button class="secondary" data-action="apply-host-count" data-network-index="${index}">Apply hosts</button>
+              <button class="fed" data-action="apply-host-count" data-network-index="${index}" title="Resize this network to the host count above">Apply hosts</button>
               <button class="secondary" data-action="add-host" data-network-index="${index}">Add host</button>
             </div>
             <div class="network-body">
@@ -1433,7 +1531,7 @@ INDEX_HTML = r"""<!doctype html>
         return Object.entries(registry)
           .filter(([, info]) => !scope || info.scope === scope)
           .map(([id, info]) =>
-            `<label class="checkbox-line" data-group="${info.group || ''}"><input data-field="${field}" type="checkbox" value="${id}" data-group="${info.group || ''}" ${sel.has(id) ? 'checked' : ''}> ${escapeHtml(info.label)}</label>`
+            `<label class="checkbox-line"><input data-field="${field}" type="checkbox" value="${id}" ${sel.has(id) ? 'checked' : ''}> ${escapeHtml(info.label)}</label>`
           ).join('');
       }
 
@@ -1531,7 +1629,10 @@ INDEX_HTML = r"""<!doctype html>
         }).join('');
         return `
           <div class="conn-editor fed-field">
-            <label>Connections</label>
+            <div class="combo-row" style="justify-content:space-between;margin-bottom:4px">
+              <label style="margin:0">Connections</label>
+              <button class="fed secondary" data-action="refresh-connections" data-network-index="${networkIndex}" data-host-index="${hostIndex}" title="Rebuild connection targets from the current service devices">Refresh</button>
+            </div>
             ${rows || '<p class="muted" style="margin:2px 0 8px">No connections.</p>'}
             <div class="combo-row">
               <select data-field="profile.addconn_type">${connOptionHtml('')}</select>
@@ -1568,6 +1669,7 @@ INDEX_HTML = r"""<!doctype html>
               <div class="span-2">
                 <label>SSH password</label>
                 <input data-field="host.password" value="${escapeHtml(host.password || (profile.slips_variant !== 'none' ? 'G9!tR4#vX7@cM2$kP8n' : 'admin'))}">
+                <button class="fed secondary" style="width:100%;margin-top:4px" data-action="randomize-password" data-network-index="${networkIndex}" data-host-index="${hostIndex}" title="Generate a strong random password">Random</button>
               </div>
               <div class="span-2 fed-field">
                 <label>Repeats</label>
@@ -1579,10 +1681,6 @@ INDEX_HTML = r"""<!doctype html>
                   <span>Enable SSH on this host</span>
                 </label>
               </div>
-              ${profile.slips_variant !== 'none' ? `<div class="span-12"><label class="checkbox-line">
-                <input data-field="host.run_web" type="checkbox" ${host.run_web ? 'checked' : ''}>
-                <span>Run web traffic generator (cron job)</span>
-              </label></div>` : ''}
               <div class="span-12 profile-box fed-box">
                 <h5>Machine profile (federation)</h5>
                 <div class="row">
@@ -1600,7 +1698,6 @@ INDEX_HTML = r"""<!doctype html>
                 </div>
               </div>
               <div class="span-12 toolbar">
-                <button class="fed secondary" data-action="generate-host-data" data-network-index="${networkIndex}" data-host-index="${hostIndex}">Regenerate data</button>
                 <button class="danger" data-action="remove-host" data-network-index="${networkIndex}" data-host-index="${hostIndex}">Remove</button>
                 <span class="muted">${escapeHtml(host.data_prompt || '')}</span>
               </div>
@@ -1950,6 +2047,35 @@ INDEX_HTML = r"""<!doctype html>
         })[ch]);
       }
 
+      function randomPassword(length = 20) {
+        // Strong, copy-safe SSH password. Ambiguous glyphs (I/l/1/O/0) and shell/
+        // cron/compose-hostile characters ($ ` " ' # ! : \ space &) are excluded so
+        // the value survives chpasswd, crontab lines, and compose parsing unchanged.
+        const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789@_-.%';
+        const bytes = new Uint32Array(length);
+        if (window.crypto && window.crypto.getRandomValues) {
+          window.crypto.getRandomValues(bytes);
+        } else {
+          for (let i = 0; i < length; i++) bytes[i] = Math.floor(Math.random() * 0xffffffff);
+        }
+        let out = '';
+        for (let i = 0; i < length; i++) out += alphabet[bytes[i] % alphabet.length];
+        return out;
+      }
+
+      function genericHost(name, networkIndex, seq) {
+        // Plain normal-user device used when resizing host lists / applying the
+        // Networks x Default-hosts preset. Carries an empty federation profile so
+        // the node renders as a plain base image until the user composes it.
+        return {
+          id: `h${(networkIndex ?? 0) + 1}_${seq}_${Math.random().toString(36).slice(2, 6)}`,
+          name, type: 'normal-user', image: 'ubuntu:24.04',
+          ssh_enabled: false, username: 'student', password: 'strato',
+          generate_data: false, data_prompt: '', data_content: '', repeats: 1,
+          profile: { slips_variant: 'none', attacker_pivot: false, services: [], connections: [] }
+        };
+      }
+
       function clamp(value, min, max) {
         return Math.min(max, Math.max(min, value));
       }
@@ -2027,6 +2153,14 @@ INDEX_HTML = r"""<!doctype html>
         const result = await api(`api/topologies/${encodeURIComponent(id)}`);
         selectedId = result.topology.id;
         model = result.topology;
+        // Legacy migration: the sensor webpage used to be the host-level
+        // run_web flag; it now lives in the services tickbox ('apache').
+        (model.networks || []).forEach((net) => (net.hosts || []).forEach((host) => {
+          host.profile = host.profile || {};
+          host.profile.services = host.profile.services || [];
+          if (host.run_web && !host.profile.services.includes('apache'))
+            host.profile.services.push('apache');
+        }));
         setStatus(`Loaded ${model.name}.`);
         render();
       }
@@ -2097,27 +2231,6 @@ INDEX_HTML = r"""<!doctype html>
         }
       }
 
-      async function generateHostData(networkIndex, hostIndex) {
-        collect();
-        const host = model.networks[networkIndex].hosts[hostIndex];
-        setStatus(`Generating data for ${host.name}...`);
-        try {
-          const job = await api('api/generate-data', {
-            method: 'POST',
-            body: JSON.stringify({ host, topology: model })
-          });
-          const result = await waitForJob(job.job_id, `Generating data for ${host.name}...`);
-          host.data_content = result.content || '';
-          host.generate_data = true;
-          setStatus(`Generated data for ${host.name}.`);
-          render();
-        } catch (error) {
-          const message = `Could not generate data for ${host.name}: ${error.message}`;
-          setStatus(message);
-          alert(message);
-        }
-      }
-
       firewallGraphEl.addEventListener('pointerdown', (event) => {
         const node = event.target.closest?.('[data-drag-kind][data-node-id]');
         if (!node || !model) return;
@@ -2158,25 +2271,19 @@ INDEX_HTML = r"""<!doctype html>
 
       document.addEventListener('input', (event) => {
         if (!event.target.matches('input, select, textarea')) return;
-        const group = event.target.dataset.group;
-        if (group && event.target.type === 'checkbox' && event.target.checked) {
-          // mutually exclusive services (e.g. snmp vs web) within a group
-          const hostRoot = event.target.closest('[data-host]');
-          if (hostRoot) {
-            hostRoot.querySelectorAll(`input[data-field="${event.target.dataset.field}"][data-group="${group}"]`).forEach((other) => {
-              if (other !== event.target) other.checked = false;
-            });
-          }
-        }
-        // The connection "add" row holds a *prospective* connection (type +
-        // target + interval) that isn't part of the model until "Add" is
-        // clicked. Editing it must not re-render, otherwise the dropdown
-        // selection is wiped back to the default.
-        if (/^profile\.addconn_/.test(event.target.dataset.field || '')) {
-          collect();
-          return;
-        }
+        const field = event.target.dataset.field || '';
+        // The connection "add" row holds a *prospective* connection that isn't in
+        // the model until "Add" is clicked; re-rendering would wipe its selection.
+        if (/^profile\.addconn_/.test(field)) { collect(); return; }
+        // Free-text / number / textarea edits must NOT re-render: render() rebuilds
+        // the whole card, dropping focus + caret mid-typing and resetting the field
+        // from the model — which is why names, CIDR and the host-count box felt
+        // impossible to edit. Structural controls (select / checkbox) still re-render.
+        const inputType = (event.target.type || '').toLowerCase();
+        const isFreeText = event.target.tagName === 'TEXTAREA' ||
+          (event.target.tagName === 'INPUT' && ['text', 'number', 'url', 'email', 'password', 'search', 'tel'].includes(inputType));
         collect();
+        if (isFreeText) return;
         if (
           event.target.closest('[data-network]') ||
           event.target.closest('[data-router]') ||
@@ -2200,9 +2307,25 @@ INDEX_HTML = r"""<!doctype html>
             return;
           }
           if (event.target.id === 'rebuildNetworks') {
+            collect();
+            if (!model.routers || !model.routers.length) model.routers = defaultRouters();
+            const rootId = model.routers[0].id;
+            const nNets = Math.max(0, Math.min(8, Number(networkCount.value) || 0));
+            const nets = model.networks.slice(0, nNets);
+            while (nets.length < nNets) {
+              const n = nets.length;
+              nets.push({ id: `network${n + 1}`, name: `Network ${n + 1}`, cidr: `10.77.${n + 1}.0/24`, internet: true, router_ids: [rootId], default_router_id: rootId, router_id: rootId, hosts: [genericHost(`Network ${n + 1}-1`, n, 1)] });
+            }
+            model.networks = nets;
+            model.router = model.router || {};
+            model.router.firewall = model.router.firewall || { allowed: [] };
+            const validPairs = new Set(model.networks.flatMap((f) => model.networks.filter((t) => t.id !== f.id).map((t) => `${f.id}->${t.id}`)));
+            model.router.firewall.allowed = (model.router.firewall.allowed || []).filter((p) => validPairs.has(p));
+            model.infrastructure = model.infrastructure || {};
+            model.infrastructure.hackerlab_network_id = model.networks.find((x) => x.id === model.infrastructure.hackerlab_network_id)?.id || model.networks[0]?.id || '';
             selectedId = null;
-            resetModel();
-            return;
+            render();
+            return setStatus(`Applied: ${model.networks.length} network${model.networks.length === 1 ? '' : 's'} (set hosts per network on each card).`);
           }
           if (event.target.id === 'balancedPreset') {
             topologyName.value = 'Balanced three-zone lab';
@@ -2241,18 +2364,50 @@ INDEX_HTML = r"""<!doctype html>
             const networkEl = document.querySelector(`[data-network="${i}"]`);
             const count = Math.max(1, Math.min(48, Number(valueOf(networkEl, 'network.hostCount')) || 1));
             const current = model.networks[i].hosts;
-            while (current.length < count) {
-              current.push({ id: `h${i + 1}_${current.length + 1}`, name: `${model.networks[i].name}-${current.length + 1}`, type: 'normal-user', image: 'ubuntu:24.04', ssh_enabled: false, username: 'student', password: 'strato', generate_data: false, data_prompt: '', data_content: '' });
-            }
+            while (current.length < count) current.push(genericHost(`${model.networks[i].name}-${current.length + 1}`, i, current.length + 1));
             current.length = count;
             render();
+            setStatus(`Applied ${count} host${count === 1 ? '' : 's'} to ${model.networks[i].name}.`);
           }
           if (action === 'add-host') {
             collect();
             const i = Number(event.target.dataset.networkIndex);
             const current = model.networks[i].hosts;
-            current.push({ id: `h${i + 1}_${current.length + 1}`, name: `${model.networks[i].name}-${current.length + 1}`, type: 'normal-user', image: 'ubuntu:24.04', ssh_enabled: false, username: 'student', password: 'strato', generate_data: false, data_prompt: '', data_content: '' });
+            current.push(genericHost(`${model.networks[i].name}-${current.length + 1}`, i, current.length + 1));
             render();
+          }
+          if (action === 'randomize-password') {
+            collect();
+            const i = Number(event.target.dataset.networkIndex);
+            const host = model.networks[i]?.hosts[Number(event.target.dataset.hostIndex)];
+            if (!host) return;
+            host.password = randomPassword();
+            render();
+            return setStatus('Generated a new random SSH password.');
+          }
+          if (action === 'refresh-connections') {
+            collect();
+            const names = new Set(allHostNames());
+            const byRole = serviceRoleHosts();
+            let removed = 0;
+            model.networks.forEach((net) => (net.hosts || []).forEach((h) => {
+              const conns = h.profile?.connections;
+              if (!conns) return;
+              const kept = conns.filter((c) => {
+                const info = CONNECTION_TYPES[c.id];
+                if (info && info.scope === 'internal') {
+                  if (c.target) return names.has(c.target);
+                  return (byRole[info.target_role] || []).length > 0;
+                }
+                return true;
+              });
+              removed += conns.length - kept.length;
+              h.profile.connections = kept;
+            }));
+            render();
+            return setStatus(removed
+              ? `Refreshed connections: removed ${removed} stale connection${removed === 1 ? '' : 's'} (target device no longer present).`
+              : 'Connections refreshed: every target still exists.');
           }
           if (action === 'add-connection') {
             collect();
@@ -2282,10 +2437,6 @@ INDEX_HTML = r"""<!doctype html>
           }
           if (action === 'delete-network') {
             collect();
-            if (model.networks.length <= 1) {
-              setStatus('At least one network is required.');
-              return;
-            }
             model.visual = normalizeVisual(model.visual);
             delete model.visual.networks[model.networks[Number(event.target.dataset.networkIndex)].id];
             model.networks.splice(Number(event.target.dataset.networkIndex), 1);
@@ -2360,7 +2511,6 @@ INDEX_HTML = r"""<!doctype html>
             model.networks[Number(event.target.dataset.networkIndex)].hosts.splice(Number(event.target.dataset.hostIndex), 1);
             render();
           }
-          if (action === 'generate-host-data') return generateHostData(Number(event.target.dataset.networkIndex), Number(event.target.dataset.hostIndex));
           if (action === 'load-topology') return loadTopology(event.target.dataset.id);
           if (action === 'delete-topology') return deleteTopology(event.target.dataset.id);
           if (action === 'start-topology') return startTopology(event.target.dataset.id);
@@ -2497,6 +2647,10 @@ def validate_topology(topology):
                 host['repeats'] = 50
             host['run_web'] = bool(host.get('run_web'))
             host['profile'] = _normalize_profile(host.get('profile'))
+            # Legacy migration: the sensor webpage used to be the host-level
+            # run_web flag; it now lives in the services tickbox ('apache').
+            if host.get('run_web') and 'apache' not in host['profile']['services']:
+                host['profile']['services'].append('apache')
             # Selecting the "static attacker" type makes it a role=attacker node.
             if host.get('type') == 'static-attacker':
                 host['profile']['role'] = 'attacker'
@@ -2573,7 +2727,9 @@ def validate_topology(topology):
         network['router_id'] = network['default_router_id']
     infrastructure = topology.setdefault('infrastructure', {})
     hackerlab_network_id = infrastructure.get('hackerlab_network_id')
-    if not hackerlab_network_id or hackerlab_network_id not in seen_networks:
+    if not networks:
+        infrastructure['hackerlab_network_id'] = ''
+    elif not hackerlab_network_id or hackerlab_network_id not in seen_networks:
         infrastructure['hackerlab_network_id'] = networks[0]['id']
     return topology
 
@@ -2784,9 +2940,9 @@ def router_script(topology, router, descendant_networks, child_routes, transit_s
     if is_root:
         for network in descendant_networks:
             if network.get('internet'):
-                forward_rules.append(f"ip saddr {network['cidr']} oifname \"$$wan_if\" accept")
+                forward_rules.append(f"ip saddr {network['cidr']} oifname \"$wan_if\" accept")
         for subnet in transit_subnets:
-            forward_rules.append(f"ip saddr {subnet} oifname \"$$wan_if\" accept")
+            forward_rules.append(f"ip saddr {subnet} oifname \"$wan_if\" accept")
     for source in topology.get('networks', []):
         for dest in topology.get('networks', []):
             if source['id'] == dest['id']:
@@ -2809,7 +2965,7 @@ def router_script(topology, router, descendant_networks, child_routes, transit_s
 table ip nat {
   chain postrouting {
     type nat hook postrouting priority srcnat; policy accept;
-    oifname "$$wan_if" masquerade
+    oifname "$wan_if" masquerade
   }
 }
 """ if is_root else ''
@@ -2819,7 +2975,7 @@ sysctl -w net.ipv4.conf.all.rp_filter=0 || true
 sysctl -w net.ipv4.conf.default.rp_filter=0 || true
 {route_block}
 {router_management_block(router)}
-wan_if="$(ip route show default | awk '{{print $$5; exit}}')"
+wan_if="$(ip route show default | awk '{{print $5; exit}}')"
 cat > /tmp/router-rules.nft <<EOF
 flush ruleset
 table inet filter {{
@@ -2978,6 +3134,8 @@ def generate_compose(topology, log_name=None):
                     f'scl.host_type={"sensor" if is_sensor else ("service" if managed else host.get("type", "host"))}',
                 ],
             }
+            if network.get('internet') and SIM_DNS:
+                svc['dns'] = list(SIM_DNS)
             # SLIPS capacity from the selected variant (strong/middle/weak).
             if is_sensor:
                 resources = SLIPS_PROFILES.get(profile.get('slips_variant', 'none'), {}).get('resources') or {}
@@ -2996,7 +3154,7 @@ def generate_compose(topology, log_name=None):
             if managed:
                 # Node setup is baked into node.conf (the single source of truth)
                 # at boot via the entrypoint — no env vars, no host bind-mounts.
-                content = node_config(topology, host, profile, peer_names_of(topology))
+                content = node_config(topology, host, profile, peer_names_of(topology), gateway_ip)
                 write_block = (
                     f"mkdir -p /opt/network-setup && "
                     f"cat > {NODE_CONFIG_PATH} <<'EOF'\n{content}EOF\n"
@@ -3014,6 +3172,71 @@ def generate_compose(topology, log_name=None):
     return compose
 
 
+def id_name_collision_warnings(topology):
+    """Warn when one host's id equals ANOTHER host's name.
+
+    Container names derive from host ids, while log mounts, profiles and
+    FL-peer roles follow host names. Ids are sticky by design (validate
+    preserves them), so renaming a host leaves its id behind; when the
+    stale id is itself the name of a sibling host, the containers swap
+    visible identities (a sensor's logs land under the attacker's name).
+    Deliberate non-name ids (s1, h1_9_xxxx) do not warn - only an id that
+    collides with a sibling host's name is reported.
+    """
+    warnings = []
+    names = set()
+    for net in topology.get('networks', []):
+        for host in net.get('hosts', []):
+            if host.get('name'):
+                names.add(host['name'])
+    for net in topology.get('networks', []):
+        for host in net.get('hosts', []):
+            hid = host.get('id')
+            if hid and hid in names and hid != host.get('name'):
+                warnings.append(
+                    f"host {host.get('name')!r} runs with id {hid!r}, which is "
+                    'also the name of another host (stale id from a rename; '
+                    'containers and log dirs will disagree)'
+                )
+    return warnings
+
+
+def _write_inventory(topology_id, topology):
+    """(Re)write topologies/<id>/inventory.md from the topology dict."""
+    try:
+        from make_inventory import inventory_markdown
+        md = inventory_markdown(topology, CONNECTION_TYPES, SERVICES)
+        (topology_path(topology_id).parent / 'inventory.md').write_text(md)
+    except Exception as exc:  # inventory is a convenience, never fatal
+        print(f'inventory generation failed for {topology_id}: {exc}')
+
+
+def seed_topologies():
+    """Load repo-bundled topologies into the data volume when absent.
+
+    Absent-only: an id already present in the volume (incl. local edits) is
+    left untouched. Writes topology.json, its compose, and inventory.md.
+    """
+    if not BUNDLED_TOPOLOGIES_DIR.is_dir():
+        return
+    for bundled in sorted(BUNDLED_TOPOLOGIES_DIR.glob('*/topology.json')):
+        try:
+            topology = read_json(bundled)
+            topology_id = topology.get('id') or bundled.parent.name
+            if topology_path(topology_id).exists():
+                continue  # already in the volume; do not overwrite
+            topology['created_at'] = topology.get('created_at') or now_ts()
+            topology['updated_at'] = now_ts()
+            write_json(topology_path(topology_id), topology)
+            _write_inventory(topology_id, topology)
+            with open(compose_path(topology_id), 'w', encoding='utf8') as fh:
+                json.dump(generate_compose(topology), fh, indent=2)
+                fh.write('\n')
+            print(f'seeded topology {topology_id} from bundle')
+        except Exception as exc:
+            print(f'failed to seed {bundled}: {exc}')
+
+
 def save_topology(payload):
     topology = validate_topology(payload)
     topology_id = normalize_identifier(topology.get('id'), slugify(topology['name']))
@@ -3025,12 +3248,16 @@ def save_topology(payload):
     topology['created_at'] = existing.get('created_at') or now_ts()
     topology['updated_at'] = now_ts()
     write_json(existing_path, topology)
+    _write_inventory(topology_id, topology)
     compose = generate_compose(topology)
     with open(compose_path(topology_id), 'w', encoding='utf8') as file:
         json.dump(compose, file, indent=2)
         file.write('\n')
     if is_running(topology_id):
         sync_hackerlab_runtime(topology)
+    # Response-only: surface stale id/name collisions to the caller without
+    # persisting them (recomputed on every save).
+    topology['warnings'] = id_name_collision_warnings(topology)
     return topology
 
 
@@ -3043,9 +3270,18 @@ def docker_command():
 # Managed federation runtime images that can be built from mounted build sources.
 FEDERATION_IMAGES = ['federation_network-slips', 'federation_network-service',
                      'federation_network-attacker']
-# Host directory (mounted into the control plane) that contains the SLIPS/runner
-# project whose Dockerfiles build the federation_network-* images.
-BUILD_SOURCES = Path(os.environ.get('FEDERATION_BUILD_SOURCES', '/srv/federation-build'))
+# Build sources for the federation_network-* images live in THIS plugin
+# (federation/: service + SLIPS overlay Dockerfiles, entrypoints, scripts,
+# detector configs). FEDERATION_BUILD_SOURCES overrides it for development.
+BUILD_SOURCES = Path(os.environ.get(
+    'FEDERATION_BUILD_SOURCES', str(Path(__file__).resolve().parent / 'federation')))
+# SLIPS itself is never copied in: the peer image is built from this repo's
+# branch with the branch's own docker/Dockerfile, then the federation layer
+# (federation/slips/Dockerfile) goes on top.
+SLIPS_REPO = os.environ.get('SLIPS_REPO', 'https://github.com/stratosphereips/StratosphereLinuxIPS.git')
+SLIPS_BRANCH = os.environ.get('SLIPS_BRANCH', 'fl_module_jan_rebased')
+SLIPS_BASE_IMAGE = 'federation_network-slips-base'
+SLIPS_COMMIT_LABEL = 'org.stratosphere.slips.commit'
 
 # Host base directory for live SLIPS runtime logs, written in real time by
 # bind-mounting each peer's /var/log/slips + /var/log/slips_output. The per-run
@@ -3096,6 +3332,70 @@ def federation_images_status():
     return {name: name in have for name in FEDERATION_IMAGES}
 
 
+def slips_image_commit(image=SLIPS_RUNTIME_IMAGE):
+    """SLIPS commit baked into a peer image ('' when unlabeled/missing)."""
+    result = subprocess.run(
+        ['docker', 'image', 'inspect', '-f',
+         '{{index .Config.Labels "' + SLIPS_COMMIT_LABEL + '"}}', image],
+        capture_output=True, text=True, timeout=30,
+    )
+    value = (result.stdout or '').strip() if result.returncode == 0 else ''
+    return '' if value in ('', '<no value>') else value
+
+
+def resolve_slips_commit(ref, repo=SLIPS_REPO):
+    """Resolve a branch/tag/sha of the SLIPS GitHub repo to a full commit sha.
+
+    Pinning the exact sha keeps image builds reproducible and stops the
+    docker layer cache from silently reusing an older checkout of a moving
+    branch.
+    """
+    if re.fullmatch(r'[0-9a-f]{40}', ref or ''):
+        return ref
+    match = re.search(r'github\.com[:/]([^/]+)/([^/]+?)(?:\.git)?$', repo)
+    if not match:
+        raise RuntimeError(f'cannot resolve {ref!r}: {repo} is not a GitHub repo')
+    url = f'https://api.github.com/repos/{match.group(1)}/{match.group(2)}/commits/{quote(ref, safe="")}'
+    request = urllib_request.Request(url, headers={'Accept': 'application/vnd.github+json'})
+    with urllib_request.urlopen(request, timeout=30) as response:
+        return json.load(response)['sha']
+
+
+def _docker_build_slips(branch, ref=None):
+    """Build the SLIPS peer image for one exact commit of the SLIPS repo.
+
+    1. base: the commit's own docker/Dockerfile, built from the git URL
+       (reused when that commit was built before);
+    2. federation layer: federation/slips/Dockerfile on top of the base.
+    Returns the commit sha.
+    """
+    sha = resolve_slips_commit(ref or branch)
+    base_tag = f'{SLIPS_BASE_IMAGE}:{sha[:12]}'
+    have_base = subprocess.run(['docker', 'image', 'inspect', base_tag],
+                               capture_output=True, text=True, timeout=30).returncode == 0
+    if not have_base:
+        result = subprocess.run(
+            ['docker', 'build', '-f', 'docker/Dockerfile',
+             '--build-arg', f'SLIPS_GIT_REF={sha}', '-t', base_tag, f'{SLIPS_REPO}#{sha}'],
+            capture_output=True, text=True, timeout=7200,
+        )
+        if result.returncode != 0:
+            raise RuntimeError('slips base build failed: ' + (result.stderr or result.stdout)[-2000:])
+    result = subprocess.run(
+        ['docker', 'build', '-f', str(BUILD_SOURCES / 'slips' / 'Dockerfile'),
+         '--build-arg', f'BASE_IMAGE={base_tag}',
+         '--build-arg', f'SLIPS_COMMIT={sha}',
+         '--build-arg', f'SLIPS_BRANCH={branch}',
+         '-t', 'scl-custom_challenge-slips', str(BUILD_SOURCES)],
+        capture_output=True, text=True, timeout=3600,
+    )
+    if result.returncode != 0:
+        raise RuntimeError('slips federation layer build failed: ' + (result.stderr or result.stdout)[-2000:])
+    subprocess.run(['docker', 'tag', 'scl-custom_challenge-slips', SLIPS_RUNTIME_IMAGE],
+                   capture_output=True, text=True, timeout=60)
+    return sha
+
+
 def _docker_build(tag, dockerfile):
     result = subprocess.run(
         ['docker', 'build', '-f', dockerfile, '-t', tag, str(BUILD_SOURCES)],
@@ -3106,11 +3406,12 @@ def _docker_build(tag, dockerfile):
     return tag
 
 
-def build_federation_images():
-    """Build + tag the federation_network-* images from mounted BUILD_SOURCES.
+def build_federation_images(slips_branch=None, slips_ref=None):
+    """Build + tag the federation_network-* images from BUILD_SOURCES.
 
-    Falls back to building just what's available; raises if none of the build
-    sources are mounted.
+    The SLIPS peer image is built from SLIPS_REPO at `slips_ref` (a commit
+    sha) or the head of `slips_branch` (default SLIPS_BRANCH). Falls back to
+    building just what's available; raises if nothing could be built.
     """
     if not BUILD_SOURCES.is_dir():
         raise RuntimeError(f'Build sources not mounted at {BUILD_SOURCES}')
@@ -3121,21 +3422,19 @@ def build_federation_images():
         log.append('federation_network-service: built')
     else:
         log.append('federation_network-service: no build source (service/Dockerfile missing)')
-    if (BUILD_SOURCES / 'slips' / 'slips.Dockerfile').exists():
-        log.append(_docker_build('scl-custom_challenge-slips',
-                                 str(BUILD_SOURCES / 'slips' / 'slips.Dockerfile')))
-        subprocess.run(['docker', 'tag', 'scl-custom_challenge-slips', 'federation_network-slips:latest'],
-                       capture_output=True, text=True, timeout=60)
-        log.append('federation_network-slips: built')
+    slips_commit = ''
+    if (BUILD_SOURCES / 'slips' / 'Dockerfile').exists():
+        branch = slips_branch or SLIPS_BRANCH
+        slips_commit = _docker_build_slips(branch, slips_ref)
+        log.append(f'federation_network-slips: built from {branch} @ {slips_commit}')
     else:
-        log.append('federation_network-slips: no build source (slips/slips.Dockerfile missing)')
+        log.append('federation_network-slips: no build source (slips/Dockerfile missing)')
     if (BUILD_SOURCES / 'attacker-static' / 'Dockerfile').exists():
         log.append(_docker_build('federation_network-attacker:latest',
                                  str(BUILD_SOURCES / 'attacker-static' / 'Dockerfile')))
         log.append('federation_network-attacker: built')
     else:
-        # The static attacker image is defined in THIS plugin repo (very basic
-        # ubuntu + nmap) — not in the mounted legacy build source.
+        # The static attacker image is defined in this repo (attacker/).
         attacker_df = Path(__file__).resolve().parent / 'attacker' / 'Dockerfile'
         if attacker_df.exists():
             result = subprocess.run(
@@ -3151,7 +3450,7 @@ def build_federation_images():
             log.append('federation_network-attacker: no Dockerfile (topology plugin attacker/ missing)')
     if not any('built' in line for line in log):
         raise RuntimeError(f'No build sources found under {BUILD_SOURCES}')
-    return {'built': federation_images_status(), 'log': log}
+    return {'built': federation_images_status(), 'slips_commit': slips_commit, 'log': log}
 
 
 def ensure_base_image():
@@ -3161,7 +3460,7 @@ def ensure_base_image():
     dockerfile = """FROM ubuntu:24.04
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    bash ca-certificates curl iproute2 iputils-ping netcat-openbsd nftables openssh-server python3 sqlite3 sudo \
+    bash ca-certificates curl iproute2 iputils-ping netcat-openbsd nftables nmap openssh-server python3 sqlite3 sudo \
   && mkdir -p /run/sshd \
   && rm -rf /var/lib/apt/lists/*
 """
@@ -3234,6 +3533,7 @@ def start_topology(topology_id, log_name=None):
         json.dump(compose, file, indent=2)
         file.write('\n')
     try:
+        detach_hackerlab_topology_networks()
         run_compose(topology_id, ['down'])
     except Exception:
         pass
@@ -3242,7 +3542,32 @@ def start_topology(topology_id, log_name=None):
     return {'status': 'started', 'log_dir': f'{EXPERIMENTS_ROOT}/{log_rel}'}
 
 
+def detach_hackerlab_topology_networks(topology_id=''):
+    """Disconnect the hackerlab from scl-topology networks.
+
+    `compose down` cannot remove a network while the hackerlab is still
+    attached, so stale networks (and their CIDRs) pile up across runs and a
+    later deploy on the same CIDR fails with 'Pool overlaps'. Detach first.
+    Limited to one topology's networks when topology_id is given."""
+    container_name = 'scl-hackerlab'
+    try:
+        net_map = docker_inspect_json(
+            ['inspect', '-f', '{{json .NetworkSettings.Networks}}', container_name]) or {}
+    except Exception:
+        return
+    for name in list(net_map.keys()):
+        if not name.startswith('scl-topology-'):
+            continue
+        if topology_id and topology_id.lower() not in name.lower():
+            continue
+        try:
+            docker_run(['network', 'disconnect', '-f', name, container_name])
+        except Exception:
+            pass
+
+
 def stop_topology(topology_id):
+    detach_hackerlab_topology_networks(topology_id)
     run_compose(topology_id, ['down'])
     return {'status': 'stopped'}
 
@@ -3405,7 +3730,8 @@ class TopologyHandler(BaseHTTPRequestHandler):
             self.send_json(200, {'topologies': list_topologies()})
             return
         if path == '/api/images':
-            self.send_json(200, {'images': federation_images_status()})
+            self.send_json(200, {'images': federation_images_status(),
+                                 'slips_commit': slips_image_commit()})
             return
         match = re.fullmatch(r'/api/jobs/([^/]+)', path)
         if match:
@@ -3434,7 +3760,9 @@ class TopologyHandler(BaseHTTPRequestHandler):
             self.send_json(200, {'topology': topology})
             return
         if path == '/api/images/build':
-            job_id = start_job(build_federation_images)
+            body = self.read_body() or {}
+            job_id = start_job(lambda: build_federation_images(
+                slips_branch=body.get('slips_branch'), slips_ref=body.get('slips_ref')))
             self.send_json(202, {'job_id': job_id})
             return
         if path == '/api/generate-data':
@@ -3492,6 +3820,7 @@ def handle_shutdown(signum, _frame):
 
 if __name__ == '__main__':
     TOPOLOGIES_DIR.mkdir(parents=True, exist_ok=True)
+    seed_topologies()
     SERVER = ThreadingHTTPServer((HOST, PORT), TopologyHandler)
     signal.signal(signal.SIGINT, handle_shutdown)
     signal.signal(signal.SIGTERM, handle_shutdown)

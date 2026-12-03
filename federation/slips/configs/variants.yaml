@@ -1,0 +1,65 @@
+# Detector variants: strong/middle/weak peers differ in (a) which SLIPS
+# modules are disabled and (b) optional per-variant config overlays.
+#
+# Each variant is either a bare list of module names to disable, or a mapping:
+#   disable: [ ... module names ... ]
+#   config:  { <section>: { <key>: <value> } }   # optional per-variant deltas
+# Disable names follow SLIPS matching (lowercase, '_'/'-'/' ' stripped,
+# substring of the module path), so 'brute_force' disables brute_force_detector.
+# A config section may be a base slips.yaml section or a module dir name (so a
+# module can read its own per-variant setting). render_configs.py rejects an
+# unknown config section, a disable name that matches no module, and any name
+# that would disable the federated module.
+#
+# Strength gradient (conn flows): conn_analyzer is the only module whose
+# conn-flow labels no other module duplicates; disabling it, then the ML
+# detectors, steps conn recall down strong -> middle -> weak.
+# ARP flows: the `arp` module is the ONLY source of ARP labels and ARP is ~85%
+# of traffic, so a binary on/off would make middle==strong on ARP and drown the
+# gradient. We grade it with arp.scan_detection_rate (the fraction of a detected
+# sweep's flows cited as evidence) - equivalent to three ARP detectors of
+# different capability. Evenly spaced by design: strong 1.0 (omitted = default),
+# middle 0.75, weak 0.5 - so the per-peer order holds on ARP as well as conn.
+# Blocking: no variant disables the `blocking` module. SLIPS loads it only
+# when started with -p (slips-entrypoint.sh, run.conf SLIPS_BLOCKING=1), so
+# without -p nothing changes. `arp_poisoner` must stay disabled in EVERY
+# variant: under -p it would ARP-spoof blocked IPs for the whole LAN, not
+# just this peer.
+default: strong
+
+variants:
+  strong:
+    disable:
+      - template
+      - exporting_alerts
+      - leak_detector
+      - cyst
+      - arp_poisoner
+  middle:
+    disable:
+      - template
+      - exporting_alerts
+      - leak_detector
+      - cyst
+      - brute_force
+      - anomaly_detection
+      - conn_analyzer
+      - arp_poisoner
+    config:
+      arp:
+        scan_detection_rate: 0.75
+  weak:
+    disable:
+      - template
+      - exporting_alerts
+      - leak_detector
+      - cyst
+      - brute_force
+      - anomaly_detection
+      - conn_analyzer
+      - network_discovery
+      - ml_linear
+      - arp_poisoner
+    config:
+      arp:
+        scan_detection_rate: 0.5
